@@ -1,5 +1,5 @@
 #-----------------------------------------------------------------------------------------------#
-# PWI4 Sequencer for SSDL BULL's-eye VER 2.0.4 BUILD 2026072320401                              #
+# PWI4 Sequencer for SSDL BULL's-eye VER 2.1.0 BUILD 2026121621001                              #
 # Copyright 2026 Kiyoaki Okudaira * Kyushu University / IAU-CPS SatHub                          #
 #-----------------------------------------------------------------------------------------------#
 
@@ -18,6 +18,31 @@
 # bugfix 2026.05.10: Support celestrak.org orbital elements format changes (ver 2.0.2)          #
 # update 2026.06.18: Support TRACKSAT FROM=ALT=deg trigger (ver 2.0.3)                          #
 # update 2026.07.21: Modify SPICE kernel overflow error when using altitude trigger (ver 2.0.4) #
+# update 2026.12.16: SharpCap link: SHARPCAP blocks, profiles, automatic plate solve (ver 2.1.0) #
+#-----------------------------------------------------------------------------------------------#
+
+#-----------------------------------------------------------------------------------------------#
+# SHARPCAP LINK                                                                                 #
+#-----------------------------------------------------------------------------------------------#
+# Off until it is set up. With the link off everything works as in ver 2.0.4.                   #
+#                                                                                               #
+# SET UP                                                                                        #
+#  1. Run the bridge script (sharpcap_bridge.py, 0.8.1 or later) in SharpCap.                   #
+#  2. SharpCap on another PC: allow this PC in the Bridge window of SharpCap, copy the token.   #
+#  3. Here: menu PWI4 Sequencer > SharpCap link... , Test connection, Save.                     #
+#                                                                                               #
+# COMMANDS (written as at telescope.ssdlab.info)                                                #
+#  SHARPCAP [FROM=...] [TO=...]     Steps of SharpCap's own sequencer, one per line, up to      #
+#      ...                          END SHARPCAP. The next command waits until they are done.   #
+#  END SHARPCAP                     FROM: ASAP / ENTER / time / ALT=deg  TO: time / ALT=deg     #
+#  SCLOADPROFILE "name"             Load a capture profile of the open camera.                  #
+#  SCSOLVEANDSYNC [CONFIRM=YES|NO] [ONFAIL=ASK|SKIP|STOP]                                       #
+#                                   Plate solve in SharpCap and add the point to the model.     #
+#                                                                                               #
+#  TO=ALT=deg ends SharpCap's steps when the telescope goes below that altitude.                #
+#  "Stop runner" also stops the steps or the plate solve this program began in SharpCap.        #
+#  MOUNT GOTO and MOUNT SOLVEANDSYNC inside a block are carried out by PWI4 Sequencer.          #
+#  To capture while tracking a satellite, see example/sharpcap_sequence.pws.                    #
 #-----------------------------------------------------------------------------------------------#
 
 #-----------------------------------------------------------------------------------------------#

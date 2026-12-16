@@ -1,0 +1,16 @@
+################################################################################
+# EXAMPLE SEQUENCE WITH SHARPCAP LINK (ver 2.1.0 or later)                     #
+# Plate solve on a star field, then capture a satellite while tracking it      #
+################################################################################
+CONNECTPWI4
+SCLOADPROFILE "Plate Solve"
+GOTORADEC RA=20:47:55.0 DEC=+10:22:31.8 AT=ASAP
+SCSOLVEANDSYNC CONFIRM=YES ONFAIL=ASK
+TRACKSAT 25544 FROM=ALT=20 TO=FALSE
+SHARPCAP TO=ALT=15
+    SET EXPOSURE TO 0.05
+    SET GAIN TO 56
+    WAIT FOR FRAME
+    CAPTURE 3600 SECONDS LIVE FRAMES
+END SHARPCAP
+STOPMOUNT

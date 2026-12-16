@@ -14,13 +14,14 @@
 # bugfix 2026.05.10: Support celestrak.org orbital elements format changes (ver 2.0.2)          #
 # update 2026.06.18: Support TRACKSAT FROM=ALT=deg trigger (ver 2.0.3)                          #
 # bugfix 2026.07.21: Prevent repeated SPICE kernel loading during FROM=ALT wait (ver 2.0.4)     #
+# update 2026.12.16: SharpCap link: SHARPCAP blocks, profiles, automatic plate solve (ver 2.1.0) #
 #-----------------------------------------------------------------------------------------------#
 
 #-----------------------------------------------------------------------------------------------#
 # VERSION                                                                                       #
 #-----------------------------------------------------------------------------------------------#
-version = "2.0.4"
-version_number = 2026072320401
+version = "2.1.0"
+version_number = 2026121621001
 
 #-----------------------------------------------------------------------------------------------#
 # OPTIONS                                                                                       #
@@ -57,6 +58,8 @@ import sys
 
 from PIL import Image, ImageTk
 
+from config import sharpcap_link
+
 APP_NAME = "PWI4 Sequencer for SSDL BULL\'s-eye"
 COPYRIGHT_TEXT = "Copyright (c) 2026 Kiyoaki Okudaira - Kyushu University / IAU-CPS SatHub"
 
@@ -87,6 +90,7 @@ scscript_PATH = appPATH + "SharpCap sequence/"
 readme_PATH = appPATH + "README.txt"
 preference_PATH = appPATH + "_internal/preferences/"
 src_PATH = appPATH + "_internal/src/"
+SHARPCAP_SETTINGS_PATH = sharpcap_link.settings_path(preference_PATH)
 
 
 def parse_version_number(text) -> int:
@@ -296,7 +300,13 @@ def sequence_schedule_label(line: str) -> str:
                 return f"Sat El >= {alt_value} deg"
             return format_sequence_time_value(from_value)
         if cmd == "SCSOLVEANDSYNC":
-            return "Input"
+            automatic = parse_key_value_tokens(parts[1:]).get("CONFIRM", "YES").upper() == "NO"
+            return "ASAP" if automatic else "Input"
+        if cmd == "SHARPCAP":
+            from_value = parse_key_value_tokens(parts[1:]).get("FROM", "ASAP")
+            if from_value.upper().startswith("ALT="):
+                return f"El >= {from_value.split('=', 1)[1]} deg"
+            return format_sequence_time_value(from_value)
         return "ASAP"
     except Exception:
         return "?"
@@ -310,7 +320,13 @@ def display_sequence_with_time(line: str) -> str:
 
 
 def executable_indices(lines):
-    return [i for i, line in enumerate(lines) if is_executable_sequence(line)]
+    """Where each command starts. A SHARPCAP ... END SHARPCAP block counts as one."""
+    return [i for i, _, _ in sharpcap_link.split_units(lines)]
+
+
+def unit_label(lines) -> str:
+    """A command (or a whole SHARPCAP block) in one line."""
+    return sharpcap_link.block_summary(lines) if len(lines) > 1 else normalize_line(lines[0])
 
 
 @dataclass
@@ -319,6 +335,19 @@ class BlockSpec:
     command: str
     fields: tuple
     builder: callable
+    body: str = ""        # what the text box of a block (SHARPCAP) starts with
+
+
+def build_sharpcap(v):
+    head = "SHARPCAP" + "".join(f" {key}={v[name]}" for key, name in (("FROM", "from"), ("TO", "to")) if v[name])
+    return "\n".join([head] + ["    " + ln.rstrip() for ln in v["body"].splitlines() if ln.strip()] + ["END SHARPCAP"])
+
+
+def build_solve(v):
+    """The options are only written out when they differ from what is done without them."""
+    confirm, onfail = v["confirm"].upper(), v["onfail"].upper()
+    return "SCSOLVEANDSYNC" + (f" CONFIRM={confirm}" if confirm not in {"", "YES"} else "") + \
+        (f" ONFAIL={onfail}" if onfail not in {"", "ASK"} else "")
 
 
 BLOCKS = [
@@ -335,14 +364,21 @@ BLOCKS = [
     BlockSpec("ENABLETRACKSTAR", "ENABLETRACKSTAR", (), lambda v: "ENABLETRACKSTAR"),
     BlockSpec("DISABLETRACKSTAR", "DISABLETRACKSTAR", (), lambda v: "DISABLETRACKSTAR"),
     BlockSpec("STOPMOUNT", "STOPMOUNT", (), lambda v: "STOPMOUNT"),
-    BlockSpec("SCSOLVEANDSYNC", "SCSOLVEANDSYNC", (), lambda v: "SCSOLVEANDSYNC"),
+    BlockSpec("SCSOLVEANDSYNC", "SCSOLVEANDSYNC", (("confirm", "Ask before adding the point: YES / NO", "YES"), ("onfail", "If it fails: ASK / SKIP / STOP", "ASK")), build_solve),
+    BlockSpec("SCLOADPROFILE", "SCLOADPROFILE", (("profile", "Capture profile of the open camera", "Plate Solve"),), lambda v: f'SCLOADPROFILE "{v["profile"]}"'),
+    BlockSpec("SHARPCAP", "SHARPCAP", (("from", "FROM time / ASAP / ENTER / ALT=deg", ""), ("to", "TO time / ALT=deg (empty: until SharpCap is done)", "")), build_sharpcap,
+              body="SET EXPOSURE TO 0.5\nSET GAIN TO 56\nWAIT FOR FRAME\nCAPTURE 100 LIVE FRAMES"),
     BlockSpec("CONFIGSPACETRACK", "CONFIGSPACETRACK", (("id", "Space-Track ID", ""), ("password", "Password", "")), lambda v: f"CONFIGSPACETRACK ID={v['id']} PASSWORD={v['password']}"),
     BlockSpec("COMMENT", "#", (("text", "Comment", ""),), lambda v: f"# {v['text']}"),
 ]
 
 
 class SequenceRunner:
-    def __init__(self, log, ask, select_file, state_callback):
+    SHARPCAP_PATIENCE = 60.0         # s: how long SharpCap may stay silent while it runs a sequence
+    SOLVE_LIMIT = 600.0              # s: the longest a plate solve may take
+
+    def __init__(self, log, ask, select_file, state_callback, sharpcap=None):
+        self.sharpcap = sharpcap or sharpcap_link.SharpCapLink(sharpcap_link.load_settings(""))
         self.log = log
         self.ask = ask
         self.select_file = select_file
@@ -825,7 +861,274 @@ class SequenceRunner:
                 break
             self.sleep(0.2)
 
-    def sc_solveandsync(self):
+    #---------------------------------------------------------------------------------------------#
+    # SharpCap link (Settings: PWI4 Sequencer > SharpCap link...)                                  #
+    #---------------------------------------------------------------------------------------------#
+    def check_sequence(self, lines):
+        """What has to be put right before the sequence is started: [(line number, problem)]."""
+        problems = []
+        for i, unit, closed in sharpcap_link.split_units(lines):
+            parts = unit[0].split()
+            cmd, problem = parts[0], ""
+            if cmd in {"SHARPCAP", "SCLOADPROFILE"} and not self.sharpcap.enabled:
+                problem = f"{cmd} needs the SharpCap link (menu PWI4 Sequencer > SharpCap link...)"
+            elif cmd == "SHARPCAP" and not closed:
+                problem = "SHARPCAP without END SHARPCAP"
+            elif cmd == "SHARPCAP":
+                try:
+                    self.read_sharpcap_options(parts[1:])
+                    sharpcap_link.read_block(unit[1:-1])
+                except ValueError as e:
+                    problem = str(e)
+            elif sharpcap_link.is_block_end(unit[0]):
+                problem = "END SHARPCAP without SHARPCAP"
+            elif cmd == "SCLOADPROFILE" and not self.profile_name(unit[0]):
+                problem = "SCLOADPROFILE needs the name of a profile"
+            elif cmd == "SCSOLVEANDSYNC":
+                try:
+                    self.read_solve_options(parts[1:])
+                except ValueError as e:
+                    problem = str(e)
+            elif cmd == "TRACKSAT" and parts[-1].upper() == "DO":
+                problem = "TRACKSAT ... DO is not supported here. Use TO=FALSE, then SHARPCAP TO=..., then STOPMOUNT"
+            if problem:
+                problems.append((i + 1, problem))
+        return problems
+
+    @staticmethod
+    def read_options(tokens, known):
+        opts = parse_key_value_tokens(tokens)
+        wrong = [t for t in tokens if t.split("=", 1)[0].upper() not in known or "=" not in t]
+        if wrong:
+            raise ValueError(f"Unknown option: {wrong[0]}")
+        return opts
+
+    @classmethod
+    def read_sharpcap_options(cls, tokens):
+        """-> (FROM, TO); TO is None when SharpCap is left to finish by itself."""
+        opts = cls.read_options(tokens, {"FROM", "TO"})
+        from_value, to_value = opts.get("FROM", "ASAP"), opts.get("TO")
+        for key, value, words in (("FROM", from_value, {"ASAP", "ENTER"}), ("TO", to_value, {"FALSE"})):
+            if value is None or value.upper() in words:
+                continue
+            try:
+                if value.upper().startswith("ALT="):
+                    float(value.split("=", 1)[1])
+                else:
+                    datetime.strptime(value[:19], "%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                raise ValueError(f"SHARPCAP {key}={value} is neither a time nor ALT=deg nor {' / '.join(sorted(words))}")
+        return from_value, None if to_value is None or to_value.upper() == "FALSE" else to_value
+
+    @classmethod
+    def read_solve_options(cls, tokens):
+        opts = cls.read_options(tokens, {"CONFIRM", "ONFAIL"})
+        confirm, onfail = opts.get("CONFIRM", "YES").upper(), opts.get("ONFAIL", "ASK").upper()
+        if confirm not in {"YES", "NO"} or onfail not in {"ASK", "SKIP", "STOP"}:
+            raise ValueError("SCSOLVEANDSYNC takes CONFIRM=YES|NO and ONFAIL=ASK|SKIP|STOP")
+        return confirm, onfail
+
+    @staticmethod
+    def profile_name(line):
+        return line.strip()[len("SCLOADPROFILE"):].strip().strip('"').strip()
+
+    def sc_load_profile(self, name):
+        self.log("info", f"   Loading SharpCap profile {name}")
+        self.sharpcap.command("load_profile", profile=name)
+        self.log("info", "   Done")
+
+    def wait_alt_above(self, alt):
+        self.log("info", f"   Holding until Telescope Altitude goes above {alt} deg")
+        while self.pwi4.status().mount.altitude_degs < float(alt):
+            self.sleep(1)
+        self.log("info", "   Done")
+
+    def end_condition(self, to_value):
+        """-> a function that returns why SharpCap has to be stopped now, or '' while it may go on."""
+        if to_value is None:
+            return lambda: ""
+        if to_value.upper().startswith("ALT="):
+            limit, former = float(to_value.split("=", 1)[1]), [-90.0]
+
+            def low():                           # as TRACKSAT TO=ALT=: below the limit and going down
+                altitude = self.pwi4.status().mount.altitude_degs
+                reached = altitude < limit and altitude < former[0]
+                former[0] = altitude
+                return f"Telescope Altitude is below {limit:g} deg" if reached else ""
+            return low
+        target = datetime.strptime(to_value[:19], "%Y-%m-%dT%H:%M:%S")
+        return lambda: f"It is {to_value[:19]}" if datetime.now() >= target else ""
+
+    def sc_run_block(self, unit):
+        from_value, to_value = self.read_sharpcap_options(unit[0].split()[1:])
+        plan = sharpcap_link.read_block(unit[1:-1])
+        if from_value.upper() == "ENTER":
+            self.wait_enter()
+        elif from_value.upper().startswith("ALT="):
+            self.wait_alt_above(from_value.split("=", 1)[1])
+        elif from_value.upper() != "ASAP":
+            self.wait_dt(from_value)
+        ended = self.end_condition(to_value)
+        for piece in plan:
+            self._check_stop()
+            why = ended()
+            if not why and piece[0] == "script":
+                why = self.sc_run_script(piece[1], ended)
+            elif not why and piece[0] == "ignore":
+                for inner in piece[1]:
+                    try:
+                        self.sc_mount_step(inner)
+                    except KeyboardInterrupt:
+                        raise
+                    except Exception as exc:
+                        self.log("warning", f" ! {exc} (IGNORE ERRORS: going on)")
+            elif not why:
+                self.sc_mount_step(piece)
+            if why:
+                self.log("info", f"   {why}: SharpCap sequence ended here")
+                return
+
+    def sc_mount_step(self, piece):
+        """MOUNT GOTO / MOUNT SOLVEANDSYNC: the telescope is not connected to SharpCap, so they are done here."""
+        if piece[0] == "goto":
+            self.goto_radec(piece[1], piece[2])
+        else:
+            self.sc_solve_once(False)
+
+    def sc_run_script(self, script, ended):
+        """Have SharpCap's sequencer run the steps and wait for it. -> '' or why it was cut short.
+
+        Whatever ends the wait early (the stop button, TO=, an error) also stops SharpCap's sequencer."""
+        state = self.sharpcap.checked_state()
+        before = (state.get("job") or {}).get("id") or 0
+        self.log("info", f"   SharpCap: {sharpcap_link.describe_state(state)}")
+        try:
+            wanted = self.sharpcap.command("sequence_run", script=script).get("id")
+        except sharpcap_link.LinkRefused:
+            raise
+        except sharpcap_link.LinkError:
+            # no answer: SharpCap may have started all the same
+            job = self.sharpcap.state().get("job") or {}
+            if job.get("kind") != "sequence" or (job.get("id") or 0) <= before:
+                raise
+            wanted = job["id"]
+        self.log("info", f"   SharpCap sequence started ({len(script.splitlines()) - 2} steps)")
+        seen, frames = time.time(), None
+        try:
+            while True:
+                self.sleep(1)
+                why = ended()
+                if why:
+                    self.sc_stop("sequence_stop", wanted)
+                    return why
+                try:
+                    state = self.sharpcap.state()
+                    job, camera = state.get("job") or {}, state.get("camera") or {}
+                except sharpcap_link.LinkError as exc:
+                    if time.time() - seen > self.SHARPCAP_PATIENCE:
+                        raise sharpcap_link.LinkError(f"No answer for {self.SHARPCAP_PATIENCE:.0f} s. {exc}")
+                    continue
+                if job.get("kind") != "sequence" or job.get("id") != wanted:
+                    raise sharpcap_link.LinkError("SharpCap or its bridge was restarted while the sequence ran")
+                seen = time.time()
+                if job.get("state") == "failed":
+                    raise sharpcap_link.LinkError(f"SharpCap sequence failed: {job.get('error') or 'no reason given'}")
+                if job.get("state") != "running":
+                    self.log("info", "   SharpCap sequence finished")
+                    return ""
+                capturing = bool(camera.get("capturing"))
+                if capturing != bool(frames):
+                    self.log("info", "   SharpCap is capturing" if capturing else "   SharpCap finished a capture")
+                frames = capturing
+        except BaseException:
+            self.sc_stop("sequence_stop", wanted)
+            raise
+
+    def sc_stop(self, command, wanted):
+        """Stop the job this sequence began (nothing happens when it is over, or when another one runs)."""
+        try:
+            job = self.sharpcap.state().get("job") or {}
+            if job.get("state") == "running" and job.get("id") == wanted:
+                self.sharpcap.command(command)
+                self.log("warning", " ! SharpCap was stopped")
+        except sharpcap_link.LinkError as exc:
+            play_alert_sound()
+            self.log("error", f" X ERROR : SharpCap could not be stopped, stop it by hand: {exc}")
+
+    def sc_solve_once(self, confirm):
+        """Plate solve in SharpCap and add the point to the mount model. LinkError: it was not added."""
+        if self.pwi4 is None:
+            raise sharpcap_link.LinkError("PWI4 is not connected (CONNECTPWI4)")
+        state = self.sharpcap.checked_state()
+        before = (state.get("solve") or {}).get("time")
+        start = self.pwi4.status().mount
+        if start.is_slewing or not start.is_tracking:
+            raise sharpcap_link.LinkError("The telescope has to be tracking during a plate solve")
+        self.log("info", f"   SharpCap: {sharpcap_link.describe_state(state)}")
+        self.log("info", "   Plate solving...")
+        wanted = self.sharpcap.command("solve").get("id")
+        started = seen = time.time()
+        try:
+            while True:
+                self.sleep(1)
+                if time.time() - started > self.SOLVE_LIMIT:
+                    raise sharpcap_link.LinkError(f"The plate solve took more than {self.SOLVE_LIMIT:.0f} s")
+                try:
+                    state = self.sharpcap.state()
+                except sharpcap_link.LinkError:
+                    if time.time() - seen > self.SHARPCAP_PATIENCE:
+                        raise
+                    continue
+                seen, job = time.time(), state.get("job") or {}
+                if job.get("kind") != "solve" or job.get("id") != wanted:
+                    raise sharpcap_link.LinkError("The result was lost (SharpCap was used for something else)")
+                if job.get("state") == "failed":
+                    raise sharpcap_link.LinkError(f"Plate solve failed: {job.get('error') or 'no reason given'}")
+                if job.get("state") != "running":
+                    break
+        except BaseException:
+            self.sc_stop("solve_cancel", wanted)
+            raise
+        solve = state.get("solve") or {}
+        if solve.get("time") == before:
+            raise sharpcap_link.LinkError("SharpCap gave no new plate solve result")
+        ra, dec = sharpcap_link.read_solution(solve)
+        offset = sharpcap_link.offset_arcmin(start.ra_j2000_hours, start.dec_j2000_degs, ra, dec)
+        found = f"RA={ra:.5f} h, DEC={dec:+.4f} deg (J2000), {offset:.1f} arcmin from the telescope's position"
+        self.log("info", f"   Solved {found}")
+        if offset > sharpcap_link.SOLVE_MAX_OFFSET_DEG * 60:
+            raise sharpcap_link.LinkError(
+                f"The solved position is more than {sharpcap_link.SOLVE_MAX_OFFSET_DEG:g} deg from the telescope's position")
+        if confirm and not self.ask(f"Do you really want to sync at this coordinate?\n\n{found}"):
+            self.log("info", "   No point was added")
+            return
+        now = self.pwi4.status().mount
+        moved = sharpcap_link.offset_arcmin(start.ra_j2000_hours, start.dec_j2000_degs,
+                                            now.ra_j2000_hours, now.dec_j2000_degs) * 60
+        if now.is_slewing or not now.is_tracking or moved > sharpcap_link.SOLVE_MOVED_ARCSEC:
+            raise sharpcap_link.LinkError("The telescope has moved since the plate solve")
+        self.pwi4.mount_model_add_point(ra, dec)
+        self.log("info", "   Done")
+
+    def sc_solveandsync(self, options=()):
+        confirm, onfail = self.read_solve_options(list(options))
+        if not self.sharpcap.enabled:
+            return self.sc_solveandsync_by_hand()
+        while True:
+            try:
+                return self.sc_solve_once(confirm == "YES")
+            except sharpcap_link.LinkError as exc:
+                play_alert_sound()
+                self.log("error", f" X ERROR : {exc}")
+                if onfail == "STOP":
+                    raise KeyboardInterrupt("Plate solve failed")
+                if onfail == "SKIP" or not self.ask(
+                        f"Plate solve: no point was added.\n\n{exc}\n\nOK: try again\nCancel: go on without it"):
+                    self.log("warning", " ! Going on without adding a point")
+                    return
+
+    def sc_solveandsync_by_hand(self):
+        """Without the SharpCap link: the operator runs solveonly.py in SharpCap on this PC."""
         self.wait_enter("Run plate solve script at SharpCap, then press OK")
         try:
             fn = f"{scscript_PATH}/tmp/tmp.fits.CameraSettings.txt"
@@ -893,7 +1196,9 @@ class SequenceRunner:
                 self.wait_dt(at)
             self.goto_altaz(seq[1].split("=", 1)[1], seq[2].split("=", 1)[1])
         elif cmd == "SCSOLVEANDSYNC":
-            self.sc_solveandsync()
+            self.sc_solveandsync(seq[1:])
+        elif cmd == "SCLOADPROFILE":
+            self.sc_load_profile(self.profile_name(line))
         elif cmd == "TRACKSAT":
             # Syntax:
             # TRACKSAT 25544 FROM=ASAP TO=ALT=15
@@ -949,19 +1254,32 @@ class SequenceRunner:
 
     def run_sequence(self, lines, filename="untitled"):
         self.stop_requested = False
+        problems = self.check_sequence(lines)
+        if problems:
+            play_alert_sound()
+            for number, problem in problems:
+                self.log("error", f" X ERROR : Line {number}: {problem}")
+            self.log("error", " X Sequence was not started")
+            return
         self.log("start", f"=> START RUNNING SEQUENCE FILE {filename}")
-        for i, line in enumerate(lines):
-            original = line.strip()
-            if not is_executable_sequence(original):
-                continue
+        for i, unit, _ in sharpcap_link.split_units(lines):
+            original = unit[0].strip()
             self.state_callback(i, lines)
             self._check_stop()
             try:
-                self.run_line(original)
+                if len(unit) > 1:
+                    self.log("start", f"-> RUNNING SEQUENCE {original}")
+                    self.sc_run_block(unit)
+                    self.log("done", f" □ DONE SEQUENCE {original}")
+                else:
+                    self.run_line(original)
             except KeyboardInterrupt:
                 play_end_sound()
                 self.log("error", " X Sequence terminated")
                 return
+            except sharpcap_link.LinkError as exc:
+                play_alert_sound()
+                self.log("error", f" X ERROR : {exc}")
             except Exception as exc:
                 play_alert_sound()
                 self.log("error", f" X ERROR : Sequence \"{original}\" includes unsupported syntax or utility")
@@ -986,7 +1304,7 @@ class AddBlockDialog(simpledialog.Dialog):
         self.combo.bind("<<ComboboxSelected>>", lambda e: self.refresh_fields())
         self.field_frame = ttk.Frame(master)
         self.field_frame.grid(row=1, column=0, columnspan=2, sticky="nsew", padx=6, pady=4)
-        self.raw_var = tk.StringVar(value=self.initial_text or "")
+        self.raw_var = tk.StringVar(value="" if "\n" in (self.initial_text or "") else self.initial_text or "")
         ttk.Label(master, text="Raw command").grid(row=2, column=0, sticky="w", padx=6, pady=4)
         ttk.Entry(master, textvariable=self.raw_var, width=70).grid(row=2, column=1, sticky="ew", padx=6, pady=4)
         ttk.Button(master, text="Use raw command", command=self.use_raw).grid(row=3, column=1, sticky="e", padx=6, pady=4)
@@ -1011,6 +1329,14 @@ class AddBlockDialog(simpledialog.Dialog):
             ent = ttk.Entry(self.field_frame, textvariable=var, width=45)
             ent.grid(row=r, column=1, sticky="ew", padx=4, pady=3)
             self.vars[key] = var
+        self.body_text = None
+        if spec.body:
+            ttk.Label(self.field_frame, text="Steps, as in the Sequence\nEditor of SharpCap").grid(row=len(spec.fields), column=0, sticky="nw", padx=4, pady=3)
+            self.body_text = tk.Text(self.field_frame, width=70, height=14, wrap="none", undo=True)
+            self.body_text.grid(row=len(spec.fields), column=1, sticky="nsew", padx=4, pady=3)
+            self.body_text.insert("1.0", spec.body)
+            # the dialog takes Return as OK; in this box it is a new line
+            self.body_text.bind("<Return>", lambda e: (self.body_text.insert("insert", "\n"), "break")[1])
         self.field_frame.columnconfigure(1, weight=1)
 
     def guess_initial_block(self, text):
@@ -1022,7 +1348,25 @@ class AddBlockDialog(simpledialog.Dialog):
             if b.command == cmd or b.label == cmd:
                 self.block_var.set(b.label)
                 self.refresh_fields()
+                if cmd in {"SHARPCAP", "SCSOLVEANDSYNC", "SCLOADPROFILE"}:
+                    self.fill_fields(b, text)
                 break
+
+    def fill_fields(self, spec, text):
+        """Show what the command says now instead of the defaults."""
+        lines = text.splitlines()
+        if spec.command == "SCLOADPROFILE":
+            self.vars["profile"].set(SequenceRunner.profile_name(lines[0]))
+            return
+        opts = parse_key_value_tokens(lines[0].split()[1:])
+        for key, var in self.vars.items():
+            if key.upper() in opts:
+                var.set(opts[key.upper()])
+        if self.body_text is not None:
+            inner = lines[1:-1] if len(lines) > 1 else []
+            shared = min([len(ln) - len(ln.lstrip()) for ln in inner if ln.strip()] or [0])
+            self.body_text.delete("1.0", "end")
+            self.body_text.insert("1.0", "\n".join(ln[shared:] for ln in inner))
 
     def use_raw(self):
         self.result_line = self.raw_var.get().strip()
@@ -1033,7 +1377,11 @@ class AddBlockDialog(simpledialog.Dialog):
             return
         spec = self.current_spec()
         values = {k: var.get().strip() for k, var in self.vars.items()}
-        self.result_line = normalize_line(spec.builder(values))
+        if self.body_text is not None:
+            values["body"] = self.body_text.get("1.0", "end")
+            self.result_line = spec.builder(values)
+        else:
+            self.result_line = normalize_line(spec.builder(values))
 
 class SplashScreen(tk.Toplevel):
     def __init__(self, parent, duration=3000):
@@ -1305,6 +1653,7 @@ class SequencerGUI(tk.Tk):
             activeforeground=self.colors["select_fg"],
         )
         view_menu.add_command(label="Settings...", command=self.show_settings_dialog)
+        view_menu.add_command(label="SharpCap link...", command=self.show_sharpcap_dialog)
         view_menu.add_separator()
         view_menu.add_command(label="Check for updates...", command=self.check_for_updates)
         menubar.add_cascade(label="PWI4 Sequencer", menu=view_menu)
@@ -1625,6 +1974,115 @@ class SequencerGUI(tk.Tk):
         settings.bind("<Escape>", lambda _event: settings.destroy())
         settings.wait_window()
 
+    def show_sharpcap_dialog(self):
+        """How SharpCap is reached (sharpcap_link.py); kept per Windows user."""
+        dialog = tk.Toplevel(self)
+        dialog.title("SharpCap link...")
+        try:
+            dialog.iconbitmap(src_PATH + "logo/icon128.ico")
+        except Exception as e:
+            print("SharpCap window icon error:", e)
+        dialog.configure(bg=self.colors["bg"])
+        dialog.resizable(False, False)
+        dialog.transient(self)
+
+        saved = sharpcap_link.load_settings(SHARPCAP_SETTINGS_PATH)
+        box = ttk.Frame(dialog, padding=16)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text="SharpCap link", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+
+        labels = {"off": "Off", "local": "SharpCap on this PC", "remote": "SharpCap on another PC"}
+        mode_var = tk.StringVar(value=labels[saved["mode"]])
+        ttk.Label(box, text="Connect to").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=6)
+        mode_box = ttk.Combobox(box, textvariable=mode_var, values=list(labels.values()), state="readonly", width=40)
+        mode_box.grid(row=1, column=1, columnspan=2, sticky="ew", pady=6)
+
+        host_var, port_var = tk.StringVar(value=saved["host"]), tk.StringVar(value=str(saved["port"]))
+        token_var, show_var = tk.StringVar(value=saved["token"]), tk.BooleanVar(value=False)
+        entries = []
+        for row, (text, var) in enumerate((("Address", host_var), ("Port", port_var), ("Token", token_var)), start=2):
+            ttk.Label(box, text=text).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=6)
+            entry = ttk.Entry(box, textvariable=var, width=42)
+            entry.grid(row=row, column=1, sticky="ew", pady=6)
+            entries.append(entry)
+        entries[2].configure(show="*")
+        ttk.Checkbutton(box, text="Show", variable=show_var,
+                        command=lambda: entries[2].configure(show="" if show_var.get() else "*")).grid(row=4, column=2, sticky="w", padx=(8, 0))
+        result = ttk.Label(box, text="", wraplength=460, justify="left")
+        result.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        def mode():
+            return next(k for k, v in labels.items() if v == mode_var.get())
+
+        def mode_changed(_event=None):
+            for entry in entries:
+                entry.configure(state="normal" if mode() == "remote" else "disabled")
+            test_btn.configure(state="disabled" if mode() == "off" else "normal")
+            result.configure(text="")
+
+        def read_form():
+            try:
+                return sharpcap_link.check_settings(mode(), host_var.get(), port_var.get(), token_var.get())
+            except ValueError as e:
+                result.configure(text=str(e), foreground=self.colors["error"])
+                return None
+
+        def test():
+            settings = read_form()
+            if settings is None:
+                return
+            test_btn.configure(state="disabled")
+            result.configure(text="Connecting...", foreground=self.colors["fg"])
+            answer = queue.Queue()
+
+            def work():
+                try:
+                    state = sharpcap_link.SharpCapLink(settings).checked_state()
+                    answer.put((True, "Connected: " + sharpcap_link.describe_state(state)))
+                except Exception as e:
+                    answer.put((False, str(e)))
+
+            def look():
+                if not dialog.winfo_exists():
+                    return
+                try:
+                    ok, text = answer.get_nowait()
+                except queue.Empty:
+                    dialog.after(100, look)
+                    return
+                test_btn.configure(state="disabled" if mode() == "off" else "normal")
+                result.configure(text=text, foreground=self.colors["success" if ok else "error"])
+            threading.Thread(target=work, daemon=True).start()
+            look()
+
+        def save():
+            settings = read_form()
+            if settings is None:
+                return
+            try:
+                sharpcap_link.save_settings(SHARPCAP_SETTINGS_PATH, settings)
+            except OSError as e:
+                result.configure(text=f"Failed to save the settings: {e}", foreground=self.colors["error"])
+                return
+            self.add_log("info", f"   SharpCap link: {labels[settings['mode']]}")
+            dialog.destroy()
+
+        buttons = ttk.Frame(box)
+        buttons.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(18, 0))
+        test_btn = ttk.Button(buttons, text="Test connection", command=test)
+        test_btn.pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="Save", command=save).pack(side="right")
+        box.columnconfigure(1, weight=1)
+        mode_box.bind("<<ComboboxSelected>>", mode_changed)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        mode_changed()
+
+        dialog.update_idletasks()
+        dialog.geometry(f"+{self.winfo_x() + max(0, (self.winfo_width() - dialog.winfo_width()) // 2)}"
+                        f"+{self.winfo_y() + max(0, (self.winfo_height() - dialog.winfo_height()) // 3)}")
+        dialog.grab_set()
+
     def show_history_dialog(self):
         """Show appPATH + README.txt in a scrollable Help window."""
         history = tk.Toplevel(self)
@@ -1831,7 +2289,7 @@ class SequencerGUI(tk.Tk):
             ttk.Button(toolbar, text=text, command=cmd).pack(side="left", padx=2)
         # ttk.Button(toolbar, text="Export raw text", command=self.refresh_text_from_blocks).pack(side="right", padx=2)
 
-        columns = ("no", "raw_index", "status", "time", "command")
+        columns = ("no", "raw_index", "status", "time", "command", "source")
         self.tree = ttk.Treeview(left, columns=columns, show="headings", selectmode="browse")
         self.tree.configure(displaycolumns=("no", "status", "time", "command"))
         self.tree.heading("no", text="#")
@@ -2017,7 +2475,7 @@ class SequencerGUI(tk.Tk):
         # Comment/blank rows are intentionally NOT shown in this table.
         for iid in self.tree.get_children():
             raw_i = int(self.tree.set(iid, "raw_index"))
-            line = self.tree.set(iid, "command")
+            line = self.tree.set(iid, "source").split("\n")[0]
             if current is None:
                 self.tree.set(iid, "status", "")
                 self.tree.set(iid, "time", sequence_schedule_label(line))
@@ -2049,16 +2507,15 @@ class SequencerGUI(tk.Tk):
             self.next_label.configure(text=f"Next: {nxt}")
 
     def get_lines_from_tree(self):
-        return [self.tree.set(iid, "command") for iid in self.tree.get_children()]
+        return [ln for iid in self.tree.get_children() for ln in self.tree.set(iid, "source").split("\n")]
 
     def rebuild_tree_from_lines(self):
         self.tree.delete(*self.tree.get_children())
         exec_no = 1
-        for raw_i, line in enumerate(self.lines):
-            if not is_executable_sequence(line):
-                continue
+        for raw_i, unit, _ in sharpcap_link.split_units(self.lines):
             tag = "even" if exec_no % 2 == 0 else "odd"
-            self.tree.insert("", "end", values=(exec_no, raw_i, "", sequence_schedule_label(line), normalize_line(line)), tags=(tag,))
+            source = "\n".join(unit) if len(unit) > 1 else normalize_line(unit[0])
+            self.tree.insert("", "end", values=(exec_no, raw_i, "", sequence_schedule_label(unit[0]), unit_label(unit), source), tags=(tag,))
             exec_no += 1
 
     def set_lines(self, lines):
@@ -2069,9 +2526,6 @@ class SequencerGUI(tk.Tk):
 
     def refresh_text_from_blocks(self):
         self.lines = self.get_lines_from_tree()
-        for iid in self.tree.get_children():
-            line = self.tree.set(iid, "command")
-            self.tree.set(iid, "time", sequence_schedule_label(line))
         self.raw_text.delete("1.0", "end")
         self.raw_text.insert("1.0", "\n".join(self.lines))
         self.rebuild_tree_from_lines()
@@ -2088,9 +2542,9 @@ class SequencerGUI(tk.Tk):
     def add_block(self):
         dlg = AddBlockDialog(self)
         if dlg.result_line and is_executable_sequence(dlg.result_line):
-            time_label = sequence_schedule_label(dlg.result_line)
+            time_label = sequence_schedule_label(dlg.result_line.splitlines()[0])
             n = len(self.tree.get_children()) + 1
-            self.tree.insert("", "end", values=(n, n - 1, "", time_label, normalize_line(dlg.result_line)))
+            self.tree.insert("", "end", values=(n, n - 1, "", time_label, "", dlg.result_line))
             self.refresh_text_from_blocks()
 
     def edit_block(self):
@@ -2098,12 +2552,11 @@ class SequencerGUI(tk.Tk):
         if not sel:
             return
         iid = sel[0]
-        old = self.tree.set(iid, "command")
+        old = self.tree.set(iid, "source")
         dlg = AddBlockDialog(self, initial_text=old)
         if dlg.result_line:
             if is_executable_sequence(dlg.result_line):
-                self.tree.set(iid, "command", normalize_line(dlg.result_line))
-                self.tree.set(iid, "time", sequence_schedule_label(dlg.result_line))
+                self.tree.set(iid, "source", dlg.result_line)
             else:
                 self.tree.delete(iid)
                 self.renumber()
@@ -2189,7 +2642,8 @@ class SequencerGUI(tk.Tk):
         self.refresh_blocks_from_text()
         lines = list(self.lines)
         filename = self.filename or "untitled"
-        self.runner = SequenceRunner(self.log, self.ask_from_runner, self.select_file_from_runner, self.state_callback_from_runner)
+        self.runner = SequenceRunner(self.log, self.ask_from_runner, self.select_file_from_runner, self.state_callback_from_runner,
+                                     sharpcap_link.SharpCapLink(sharpcap_link.load_settings(SHARPCAP_SETTINGS_PATH)))
         self.set_running_ui(True)
         def target():
             try:
