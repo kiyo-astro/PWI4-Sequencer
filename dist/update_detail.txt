@@ -1,8 +1,9 @@
-Update ver 2.0.4 (build 2026072320401)
-Release date : JULY 23, 2026
+Update ver 3.0.0 (build 2026121630001)
+Release date : DECEMBER 16, 2026
 
-bugfix : Modify SPICE kernel overflow error when using altitude trigger.
-build 2026072320401 : SharpCap Plate-Solve Sequence modification patch
+update : SharpCap link (menu PWI4 Sequencer > SharpCap link..., off by default)
+ - SHARPCAP ... END SHARPCAP : run steps of SharpCap's sequencer
+ - SCLOADPROFILE : load a capture profile
+ - SCSOLVEANDSYNC : plate solve without running solveonly.py by hand
 
-CAUTION : Please refer to celestrak.org for additional detail about orbital elements dataset format changes.
-https://celestrak.org/NORAD/documentation/gp-data-formats.php
+See README.txt (Help > Version history) for how to set it up.

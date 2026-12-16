@@ -1,5 +1,5 @@
 ################################################################################
-# EXAMPLE SEQUENCE WITH SHARPCAP LINK (ver 2.1.0 or later)                     #
+# EXAMPLE SEQUENCE WITH SHARPCAP LINK (ver 3.0.0 or later)                     #
 # Plate solve on a star field, then capture a satellite while tracking it      #
 ################################################################################
 CONNECTPWI4

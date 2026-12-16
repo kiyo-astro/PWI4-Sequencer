@@ -14,14 +14,14 @@
 # bugfix 2026.05.10: Support celestrak.org orbital elements format changes (ver 2.0.2)          #
 # update 2026.06.18: Support TRACKSAT FROM=ALT=deg trigger (ver 2.0.3)                          #
 # bugfix 2026.07.21: Prevent repeated SPICE kernel loading during FROM=ALT wait (ver 2.0.4)     #
-# update 2026.12.16: SharpCap link: SHARPCAP blocks, profiles, automatic plate solve (ver 2.1.0) #
+# update 2026.12.16: Support SharpCap link and automatic plate solve (ver 3.0.0)                #
 #-----------------------------------------------------------------------------------------------#
 
 #-----------------------------------------------------------------------------------------------#
 # VERSION                                                                                       #
 #-----------------------------------------------------------------------------------------------#
-version = "2.1.0"
-version_number = 2026121621001
+version = "3.0.0"
+version_number = 2026121630001
 
 #-----------------------------------------------------------------------------------------------#
 # OPTIONS                                                                                       #

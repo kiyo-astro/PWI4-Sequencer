@@ -1,5 +1,5 @@
 #-----------------------------------------------------------------------------------------------#
-# PWI4 Sequencer for SSDL BULL's-eye VER 2.1.0 BUILD 2026121621001                              #
+# PWI4 Sequencer for SSDL BULL's-eye VER 3.0.0 BUILD 2026121630001                              #
 # Copyright 2026 Kiyoaki Okudaira * Kyushu University / IAU-CPS SatHub                          #
 #-----------------------------------------------------------------------------------------------#
 
@@ -18,7 +18,7 @@
 # bugfix 2026.05.10: Support celestrak.org orbital elements format changes (ver 2.0.2)          #
 # update 2026.06.18: Support TRACKSAT FROM=ALT=deg trigger (ver 2.0.3)                          #
 # update 2026.07.21: Modify SPICE kernel overflow error when using altitude trigger (ver 2.0.4) #
-# update 2026.12.16: SharpCap link: SHARPCAP blocks, profiles, automatic plate solve (ver 2.1.0) #
+# update 2026.12.16: Support SharpCap link and automatic plate solve (ver 3.0.0)                #
 #-----------------------------------------------------------------------------------------------#
 
 #-----------------------------------------------------------------------------------------------#
